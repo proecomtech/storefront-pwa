@@ -1,12 +1,15 @@
 /**
- * The one Admin API question this app asks: what is this shop subscribed to?
+ * Every Admin API call this app makes.
  *
- * The app has no scopes and no OAuth flow, but it does not need either for
- * this. Token exchange turns the App Bridge session token the admin already
- * sends into an Admin API access token, and `currentAppInstallation` needs no
- * scopes at all — an app may always read its own installation. So the plan the
- * admin shows can come from Shopify itself, on every load, rather than from
- * whatever the last pricing-page redirect said.
+ *   activeSubscriptions  the shop's plan (no scope: an app reads its own installation)
+ *   storeProfile         the store's name, description and domain, to name the app
+ *   resolveLinks         products and collections behind app shortcuts (read_products)
+ *   appEmbedStatus       whether the embed is on in the live theme (read_themes)
+ *
+ * There is no OAuth flow. Token exchange turns the App Bridge session token the
+ * admin already sends into an Admin API access token carrying the scopes
+ * granted at install (shopify.app.toml), so every call is made on behalf of the
+ * merchant who is looking at the admin.
  *
  * The access token is held in memory and nowhere else. Losing it on a restart
  * costs one exchange on the next admin load; writing it to disk would make this
@@ -183,6 +186,165 @@ async function activeSubscriptions(shop, sessionToken) {
     .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
 }
 
+/* -------------------------------------------------------- store details */
+
+const STORE_PROFILE_QUERY = `
+  query StoreProfile {
+    shop {
+      name
+      description
+      primaryDomain { url host }
+    }
+  }
+`;
+
+/**
+ * The store's own name, description and primary domain. Used to seed the
+ * app's identity on first open, and behind the "Use store details" button, so
+ * the installed app is named after the store rather than its myshopify handle.
+ */
+async function storeProfile(shop, sessionToken) {
+  const data = await graphql(shop, sessionToken, STORE_PROFILE_QUERY, {});
+  const s = data.shop || {};
+  return {
+    name: s.name || '',
+    description: s.description || '',
+    primaryDomain: s.primaryDomain ? { url: s.primaryDomain.url, host: s.primaryDomain.host } : null,
+  };
+}
+
+/* ------------------------------------------------------ catalogue links */
+
+const LINK_ID = /^gid:\/\/shopify\/(Product|Collection)\/\d+$/;
+
+const RESOLVE_LINKS_QUERY = `
+  query ResolveLinks($ids: [ID!]!) {
+    nodes(ids: $ids) {
+      __typename
+      id
+      ... on Product { title handle status onlineStoreUrl }
+      ... on Collection { title handle }
+    }
+  }
+`;
+
+/**
+ * Turn product and collection IDs into storefront paths, read live from the
+ * catalogue (read_products).
+ *
+ * Returns a Map of id -> { id, type, title, url, available }. An ID that no
+ * longer exists is absent from the map. A product that is not active or not
+ * published to the Online Store is present with available: false, because a
+ * shortcut to it would open a 404 in the installed app.
+ */
+async function resolveLinks(shop, sessionToken, ids) {
+  const wanted = Array.from(new Set((ids || []).filter((id) => LINK_ID.test(String(id))))).slice(0, 50);
+  const out = new Map();
+  if (!wanted.length) return out;
+
+  const data = await graphql(shop, sessionToken, RESOLVE_LINKS_QUERY, { ids: wanted });
+  for (const node of data.nodes || []) {
+    if (!node || !node.handle) continue;
+    if (node.__typename === 'Product') {
+      out.set(node.id, {
+        id: node.id,
+        type: 'product',
+        title: node.title,
+        url: '/products/' + node.handle,
+        available: node.status === 'ACTIVE' && Boolean(node.onlineStoreUrl),
+      });
+    } else if (node.__typename === 'Collection') {
+      out.set(node.id, {
+        id: node.id,
+        type: 'collection',
+        title: node.title,
+        url: '/collections/' + node.handle,
+        available: true,
+      });
+    }
+  }
+  return out;
+}
+
+/* ------------------------------------------------------- live theme embed */
+
+const LIVE_THEME_QUERY = `
+  query LiveThemeSettings {
+    themes(first: 1, roles: [MAIN]) {
+      nodes {
+        id
+        name
+        files(filenames: ["config/settings_data.json"], first: 1) {
+          nodes {
+            filename
+            body {
+              __typename
+              ... on OnlineStoreThemeFileBodyText { content }
+              ... on OnlineStoreThemeFileBodyBase64 { contentBase64 }
+              ... on OnlineStoreThemeFileBodyUrl { url }
+            }
+          }
+        }
+      }
+    }
+  }
+`;
+
+/** settings_data.json usually opens with a generated comment block. */
+function parseThemeJson(text) {
+  const stripped = String(text || '').replace(/^\uFEFF?\s*\/\*[\s\S]*?\*\/\s*/, '');
+  return JSON.parse(stripped);
+}
+
+async function themeFileText(body) {
+  if (!body) return '';
+  if (body.content != null) return body.content;
+  if (body.contentBase64 != null) return Buffer.from(body.contentBase64, 'base64').toString('utf8');
+  if (body.url) {
+    const res = await fetch(body.url);
+    if (!res.ok) throw new Error('could not download settings_data.json: HTTP ' + res.status);
+    return res.text();
+  }
+  return '';
+}
+
+/**
+ * Whether this app's embed is switched on in the published theme, read from
+ * the theme's own settings (read_themes) rather than guessed from storefront
+ * HTML — a cached or password-protected storefront cannot mislead it.
+ *
+ * `blockMatch` is a substring of the embed's block type, normally
+ * "/blocks/pwa/<extension uid>".
+ */
+async function appEmbedStatus(shop, sessionToken, blockMatch) {
+  const data = await graphql(shop, sessionToken, LIVE_THEME_QUERY, {});
+  const theme = data.themes && data.themes.nodes && data.themes.nodes[0];
+  if (!theme) return { theme: null, found: false, enabled: false };
+
+  const file = theme.files && theme.files.nodes && theme.files.nodes[0];
+  const result = {
+    theme: { id: theme.id, name: theme.name },
+    found: false,
+    enabled: false,
+  };
+  if (!file) return result;
+
+  const json = parseThemeJson(await themeFileText(file.body));
+  // `current` is either the settings object or the name of a preset.
+  let current = json.current;
+  if (typeof current === 'string') current = (json.presets || {})[current];
+  const blocks = (current && current.blocks) || {};
+
+  for (const block of Object.values(blocks)) {
+    if (block && typeof block.type === 'string' && block.type.includes(blockMatch)) {
+      result.found = true;
+      result.enabled = block.disabled !== true;
+      if (result.enabled) break;
+    }
+  }
+  return result;
+}
+
 /** Called on app/uninstalled: the token died with the installation. */
 function forget(shop) {
   tokens.delete(shop);
@@ -190,6 +352,10 @@ function forget(shop) {
 
 module.exports = {
   ADMIN_API_VERSION,
+  LINK_ID,
   activeSubscriptions,
+  appEmbedStatus,
   forget,
+  resolveLinks,
+  storeProfile,
 };

@@ -42,8 +42,9 @@ Two HTTP surfaces on that one port, with different trust models:
 - **`/` and `/api/*`** — the embedded admin, authorised per request by an App
   Bridge session token.
 
-The app requests **no Admin API scopes** and stores no access token, so there is
-no OAuth token database to provision or back up.
+The app requests two read-only scopes (`read_products`, `read_themes`) and stores
+no access token — tokens come from token exchange per request and live in memory —
+so there is no OAuth token database to provision or back up.
 
 ### Sizing
 

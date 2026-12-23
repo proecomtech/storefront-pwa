@@ -134,7 +134,16 @@ Two surfaces with different trust models:
   Bridge session token, and the shop comes from the token's `dest` claim, never
   from the request.
 
-The app requests **no Admin API scopes** and stores no access token.
+The app requests two read-only scopes, `read_products` and `read_themes`, and stores
+no access token. Admin API tokens are obtained per request by token exchange from
+the session token and held in memory (`web/shopify-admin.js`). What it reads:
+
+| Admin API call | Scope | Used for |
+| --- | --- | --- |
+| `shop { name description primaryDomain }` | none | Naming the app after the store on first open; **Use store details** |
+| `nodes(ids:)` on `Product` / `Collection` | `read_products` | Shortcuts picked with the resource picker, re-resolved to the current handle on every save |
+| `themes(roles: [MAIN]) { files(["config/settings_data.json"]) }` | `read_themes` | Whether the app embed is on in the live theme (Home, Quick setup) |
+| `currentAppInstallation { activeSubscriptions }` | none | The shop's plan |
 
 ---
 

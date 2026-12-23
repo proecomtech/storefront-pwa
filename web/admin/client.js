@@ -367,14 +367,22 @@ function script() {
       var name = document.createElement('input');
       name.type = 'text';
       name.placeholder = 'Label, e.g. Sale';
+      name.maxLength = 30;
       name.value = row.name || '';
       name.setAttribute('data-sc-name', String(i));
+      if (row.resourceId) name.setAttribute('data-sc-resource', row.resourceId);
 
       var url = document.createElement('input');
       url.type = 'text';
       url.placeholder = '/collections/sale';
       url.value = row.url || '';
       url.setAttribute('data-sc-url', String(i));
+      // A catalogue shortcut's path comes from Shopify and is rewritten on every
+      // save, so typing over it would only be undone.
+      if (row.resourceId) {
+        url.readOnly = true;
+        url.title = 'Linked to your store. The path follows the handle in Shopify.';
+      }
 
       var remove = node('button', 'secondary icon', '\\u2715');
       remove.type = 'button';
@@ -403,9 +411,146 @@ function script() {
       var urlInput = document.querySelector('[data-sc-url="' + i + '"]');
       var name = nameInput.value.trim();
       var url = urlInput ? urlInput.value.trim() : '';
-      if (keepBlank || (name && url)) out.push({ name: name, url: url });
+      var resourceId = nameInput.getAttribute('data-sc-resource');
+      var row = { name: name, url: url };
+      if (resourceId) row.resourceId = resourceId;
+      if (keepBlank || (name && url)) out.push(row);
     });
     return out;
+  }
+
+  /*
+   * Add shortcuts from the catalogue with Shopify's own resource picker.
+   *
+   * The picker returns IDs; the server turns them into storefront paths
+   * through the Admin API, so the link is whatever handle Shopify has now and
+   * an unpublished product is refused here rather than discovered as a 404 in
+   * someone's installed app.
+   */
+  function pickShortcut(type) {
+    if (!state) return;
+    if (!window.shopify || !window.shopify.resourcePicker) {
+      banner('bad', 'The product picker is not available', ['Open this app from the Shopify admin.']);
+      return;
+    }
+
+    var rows = collectShortcuts(true).filter(function (r) { return r.name || r.url; });
+    var room = 4 - rows.length;
+    if (room <= 0) {
+      banner('warn', 'No room for another shortcut', ['Four is the most any platform shows. Remove one first.']);
+      return;
+    }
+
+    window.shopify.resourcePicker({ type: type, multiple: room, action: 'select' }).then(function (selected) {
+      if (!selected || !selected.length) return null;
+      return api('/api/links/resolve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: selected.map(function (item) { return item.id; }) })
+      }).then(function (body) {
+        var skipped = [];
+        body.links.forEach(function (link) {
+          if (link.missing) return;
+          if (!link.available) {
+            skipped.push(link.title + ' is not published to your online store, so it was not added.');
+            return;
+          }
+          if (rows.length < 4) rows.push({ name: link.title.slice(0, 30), url: link.url, resourceId: link.id });
+        });
+        state.shortcuts = rows;
+        renderShortcuts();
+        markDirty();
+        banner('warn', skipped.length ? 'Some picks were not added' : '', skipped);
+      });
+    }).catch(function (err) {
+      banner('bad', 'Could not add from your store', [err.message]);
+    });
+  }
+
+  el('pickCollection').addEventListener('click', function () { pickShortcut('collection'); });
+  el('pickProduct').addEventListener('click', function () { pickShortcut('product'); });
+
+  /* ------------------------------------------------------- store details */
+
+  /* Fill the identity fields from the store as Shopify has it. Left unsaved on
+   * purpose: the merchant sees the change in the preview and decides. */
+  el('useStoreDetails').addEventListener('click', function () {
+    var button = el('useStoreDetails');
+    var note = el('storeDetailsNote');
+    button.disabled = true;
+    note.textContent = 'Reading your store details from Shopify\\u2026';
+
+    api('/api/store').then(function (store) {
+      if (store.name) {
+        el('name').value = store.name.slice(0, 45);
+        el('shortName').value = store.name.slice(0, 12);
+      }
+      if (store.description) el('description').value = store.description.slice(0, 300);
+      markDirty();
+      updateCounters();
+      renderPreviews();
+      note.textContent = 'Filled in from ' + (store.name || 'your store') +
+        (store.primaryDomain ? ' (' + store.primaryDomain.host + ')' : '') + '. Press Save to keep it.';
+    }).catch(function (err) {
+      note.textContent = err.message;
+    }).then(function () {
+      button.disabled = false;
+    });
+  });
+
+  /* ---------------------------------------------------------- theme embed */
+
+  /* One status box, used on Home and at the top of the setup wizard. */
+  function embedBox(s) {
+    var kind;
+    var title;
+    var detail = '';
+
+    if (!s || s.error) {
+      kind = 'warn';
+      title = 'Could not read your live theme';
+      detail = s && s.error ? s.error : '';
+    } else if (!s.theme) {
+      kind = 'warn';
+      title = 'Your store has no published theme';
+    } else if (s.enabled) {
+      kind = 'good';
+      title = 'The app embed is on in ' + s.theme.name;
+      detail = 'Your storefront serves the manifest, so customers can install it.';
+    } else if (s.found) {
+      kind = 'warn';
+      title = 'The app embed is switched off in ' + s.theme.name;
+      detail = 'Turn it on in the theme editor. Nothing this app does reaches customers until it is.';
+    } else {
+      kind = 'warn';
+      title = 'The app embed has not been added to ' + s.theme.name + ' yet';
+      detail = 'The theme editor link opens with it switched on. Press Save there.';
+    }
+
+    var div = node('div', 'banner ' + kind);
+    div.appendChild(node('strong', null, title));
+    if (detail) div.appendChild(node('p', null, detail));
+
+    var editor = document.body.getAttribute('data-theme-editor');
+    if (editor && !(s && s.enabled)) {
+      var a = node('a', 'btn small', 'Open the theme editor');
+      a.href = editor;
+      a.target = '_blank';
+      a.rel = 'noopener';
+      div.appendChild(a);
+    }
+    return div;
+  }
+
+  function loadEmbed() {
+    var box = el('embedStatus');
+    return api('/api/theme-embed').then(function (s) {
+      clear(box);
+      box.appendChild(embedBox(s));
+    }).catch(function (err) {
+      clear(box);
+      box.appendChild(embedBox({ error: err.message }));
+    });
   }
 
   el('addBenefit').addEventListener('click', function () {
@@ -1460,6 +1605,15 @@ function script() {
 
     el('setupWhen').textContent = 'Last run ' + new Date(data.checkedAt).toLocaleString() + '.';
 
+    if (data.themeEmbed) {
+      var theme = node('section');
+      theme.appendChild(node('h2', null, 'Your live theme'));
+      theme.appendChild(node('p', 'hint', 'Read from the published theme\\u2019s settings in Shopify, so a ' +
+        'cached or password-protected storefront cannot hide the answer.'));
+      theme.appendChild(embedBox(data.themeEmbed));
+      box.appendChild(theme);
+    }
+
     if (data.storefront.notes && data.storefront.notes.length) {
       var notes = node('div', 'banner warn');
       notes.appendChild(node('strong', null, 'Worth knowing before you read these'));
@@ -1754,6 +1908,11 @@ function script() {
       banner('', '', []);
       render();
 
+      if (body.seeded) {
+        el('storeDetailsNote').textContent = 'Named after your store in Shopify. Change it here if the ' +
+          'app should be called something else.';
+      }
+
       var foot = el('navFoot');
       if (foot) foot.textContent = body.shop || '';
     }).catch(function (err) {
@@ -1849,6 +2008,7 @@ function script() {
   // settings form, so a slow or failing stats read must not hold up the screen a
   // merchant actually came here to edit. The sidebar's total comes from here.
   loadStats();
+  loadEmbed();
 
   /*
    * The plan.

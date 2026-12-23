@@ -51,7 +51,7 @@ function why(err) {
 /**
  * The storefront's primary domain, as a customer reaches it.
  *
- * This app has no Admin API scopes to ask Shopify, but it does not need them:
+ * The Admin API has nothing to say about a storefront's edge routing, but it is not needed:
  * the myshopify.com address redirects to the primary domain, so following that
  * one redirect is the answer. Falls back to the myshopify host when the fetch
  * fails, which is also the right answer for a store with no custom domain.

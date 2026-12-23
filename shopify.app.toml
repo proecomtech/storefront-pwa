@@ -22,7 +22,9 @@ api_version = "2026-07"
 
 [access_scopes]
 # Learn more at https://shopify.dev/docs/apps/tools/cli/configuration#access_scopes
-scopes = ""
+# read_products: app shortcuts are picked from the catalogue and re-resolved on save.
+# read_themes:   the admin reads the live theme's settings to see whether the app embed is on.
+scopes = "read_products,read_themes"
 optional_scopes = [ ]
 use_legacy_install_flow = false
 

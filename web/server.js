@@ -13,10 +13,11 @@
  *                 Bridge session token (web/auth.js). The shop comes from the
  *                 token's `dest` claim and never from the request.
  *
- * The app has no Admin API scopes and stores no access token. See
- * shopify.app.toml for why that is possible. The one Admin API call it makes —
- * reading its own subscription — uses a token exchanged from the session token
- * and held in memory only (web/shopify-admin.js).
+ * The Admin API is reached with a token exchanged from the session token and
+ * held in memory only (web/shopify-admin.js). It reads the store's details to
+ * name the app, products and collections for app shortcuts (read_products), the
+ * live theme to see whether the embed is on (read_themes), and the app's own
+ * subscription. No access token is ever written to disk.
  */
 
 require('./load-env.js');
@@ -37,11 +38,34 @@ const edge = require('./edge.js');
 const billing = require('./billing.js');
 const plans = require('./plans.js');
 const adminPage = require('./admin-page.js');
+const shopifyAdmin = require('./shopify-admin.js');
 
 const PORT = parseInt(process.env.PORT || '3009', 10);
 const VERIFY_PROXY = String(process.env.PWA_VERIFY_PROXY || '').toLowerCase() === 'true';
 const DEFAULT_PROXY_BASE = '/apps/pwa';
 const APP_VERSION = require('../package.json').version;
+
+/**
+ * What identifies this app's embed in a theme's settings_data.json: block types
+ * there look like "shopify://apps/<app>/blocks/pwa/<extension uid>". The uid is
+ * read from the extension's own toml so there is no second copy to drift; if
+ * the extension folder is not deployed alongside the server, PWA_EMBED_UID or
+ * the bare block handle is used instead.
+ */
+const EMBED_BLOCK_MATCH = (function () {
+  let uid = String(process.env.PWA_EMBED_UID || '').trim();
+  if (!uid) {
+    try {
+      const toml = fs.readFileSync(
+        path.join(__dirname, '..', 'extensions', 'storefront-pwa', 'shopify.extension.toml'), 'utf8');
+      const match = /^\s*uid\s*=\s*["']([^"']+)["']/m.exec(toml);
+      if (match) uid = match[1];
+    } catch (err) {
+      uid = '';
+    }
+  }
+  return '/blocks/pwa/' + uid;
+})();
 
 const app = express();
 app.disable('x-powered-by');
@@ -626,14 +650,85 @@ app.post('/webhooks/compliance', webhook, (req, res) => {
 
 app.use(express.json({ limit: '256kb' }));
 
+/**
+ * Seed a never-saved shop's identity from the store itself.
+ *
+ * Until a merchant saves, the manifest would otherwise call the app by its
+ * myshopify handle ("acme-store-2"). The store's real name and description are
+ * one Admin API call away, so the first admin open writes them in and the
+ * storefront is installable under the right name before anyone types anything.
+ * Best effort: a failure here leaves the defaults, which are still valid.
+ */
+async function seedFromStore(shop, sessionToken, settings) {
+  if (settings.updatedAt) return { settings, seeded: false };
+  try {
+    const profile = await shopifyAdmin.storeProfile(shop, sessionToken);
+    if (!profile.name) return { settings, seeded: false };
+    const next = {
+      ...settings,
+      name: profile.name.slice(0, 45),
+      shortName: profile.name.slice(0, 12),
+      description: settings.description || profile.description.slice(0, 300),
+    };
+    return { settings: settingsStore.write(shop, next), seeded: true };
+  } catch (err) {
+    console.warn('could not seed settings from the store for ' + shop + ': ' + err.message);
+    return { settings, seeded: false };
+  }
+}
+
 app.get('/api/settings', auth.requireSession, async (req, res, next) => {
   try {
-    const settings = settingsStore.read(req.shop);
+    const { settings, seeded } = await seedFromStore(req.shop, req.sessionToken, settingsStore.read(req.shop));
     res.set('Cache-Control', 'no-store');
-    res.json({ settings, shop: req.shop, previews: await images.thumbnails(req.shop, settings) });
+    res.json({ settings, seeded, shop: req.shop, previews: await images.thumbnails(req.shop, settings) });
   } catch (err) {
     next(err);
   }
+});
+
+/** The store's details as Shopify has them, for "Use store details". */
+app.get('/api/store', auth.requireSession, async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  try {
+    return res.json(await shopifyAdmin.storeProfile(req.shop, req.sessionToken));
+  } catch (err) {
+    return res.status(502).json({ error: 'Could not read your store details from Shopify: ' + err.message });
+  }
+});
+
+/**
+ * Resolve products and collections picked in the admin's resource picker into
+ * storefront paths. The picker returns IDs; the paths come from the catalogue,
+ * so a shortcut always points at a handle that exists.
+ */
+app.post('/api/links/resolve', auth.requireSession, async (req, res) => {
+  const ids = Array.isArray(req.body && req.body.ids) ? req.body.ids.slice(0, 50).map(String) : [];
+  res.set('Cache-Control', 'no-store');
+  try {
+    const found = await shopifyAdmin.resolveLinks(req.shop, req.sessionToken, ids);
+    return res.json({ links: ids.map((id) => found.get(id) || { id, missing: true }) });
+  } catch (err) {
+    return res.status(502).json({ error: 'Could not read your catalogue from Shopify: ' + err.message });
+  }
+});
+
+/**
+ * Whether the app embed is on in the published theme, from the theme's own
+ * settings. Never throws: the admin shows it as a status line, and a failed
+ * read is reported in `error` rather than as a failed request.
+ */
+async function embedStatus(shop, sessionToken) {
+  try {
+    return await shopifyAdmin.appEmbedStatus(shop, sessionToken, EMBED_BLOCK_MATCH);
+  } catch (err) {
+    return { error: err.message };
+  }
+}
+
+app.get('/api/theme-embed', auth.requireSession, async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  res.json(await embedStatus(req.shop, req.sessionToken));
 });
 
 /**
@@ -662,9 +757,49 @@ app.get('/api/stats', auth.requireSession, (req, res) => {
   });
 });
 
-app.post('/api/settings', auth.requireSession, (req, res) => {
+/**
+ * Refresh every shortcut that came from the catalogue.
+ *
+ * A product's handle can change after it was picked, and a product can be
+ * archived or deleted. Re-reading them on save keeps the manifest pointing at
+ * pages that exist; one that is gone is dropped with a warning rather than
+ * left to open a 404 in the installed app. If Shopify cannot be reached, the
+ * shortcuts are kept as they were — a save must not fail over a lookup.
+ */
+async function refreshShortcuts(shop, sessionToken, settings, warnings) {
+  const linked = settings.shortcuts.filter((s) => s.resourceId);
+  if (!linked.length) return;
+
+  let found;
+  try {
+    found = await shopifyAdmin.resolveLinks(shop, sessionToken, linked.map((s) => s.resourceId));
+  } catch (err) {
+    warnings.push('Could not re-check your shortcuts against your catalogue (' + err.message + '). ' +
+      'They were saved as they are.');
+    return;
+  }
+
+  settings.shortcuts = settings.shortcuts.filter((s) => {
+    if (!s.resourceId) return true;
+    const link = found.get(s.resourceId);
+    if (!link) {
+      warnings.push('Shortcut "' + s.name + '" was removed: that product or collection no longer exists.');
+      return false;
+    }
+    if (!link.available) {
+      warnings.push('Shortcut "' + s.name + '" was removed: ' + link.title + ' is not published to your ' +
+        'online store, so it would open a missing page.');
+      return false;
+    }
+    s.url = link.url;
+    return true;
+  });
+}
+
+app.post('/api/settings', auth.requireSession, async (req, res) => {
   const current = settingsStore.read(req.shop);
   const { settings, warnings } = validate.sanitise(req.body, current);
+  await refreshShortcuts(req.shop, req.sessionToken, settings, warnings);
 
   /*
    * Precache is a paid control, and this is where that is enforced — the admin
@@ -911,7 +1046,7 @@ app.post('/api/plan', auth.requireSession, async (req, res, next) => {
  * On a storefront request Shopify sends it as `path_prefix`, so nothing there
  * has to guess. The admin has no such luxury: it is an iframe on
  * admin.shopify.com with no idea what subpath the app proxy is mounted at, and
- * this app has no Admin API scopes to look it up with. So the checks below use
+ * the Admin API does not expose the app proxy configuration. So the checks below use
  * the configured default and say which URL they tried, which turns a merchant
  * who changed the subpath from confused into informed.
  */
@@ -928,7 +1063,11 @@ app.get('/api/setup', auth.requireSession, async (req, res, next) => {
   try {
     const settings = settingsStore.read(req.shop);
     res.set('Cache-Control', 'no-store');
-    res.json(await reports.checkSetup(req.shop, settings, ADMIN_PROXY_BASE));
+    const [setup, themeEmbed] = await Promise.all([
+      reports.checkSetup(req.shop, settings, ADMIN_PROXY_BASE),
+      embedStatus(req.shop, req.sessionToken),
+    ]);
+    res.json({ ...setup, themeEmbed });
   } catch (err) {
     next(err);
   }
@@ -1030,9 +1169,9 @@ app.get('/healthz', (req, res) => {
 /**
  * The URL declared as `[auth] redirect_urls` in shopify.app.toml.
  *
- * This app has no OAuth flow — `scopes = ""`, so Shopify's managed install
- * grants it without an authorization code and the embedded admin authenticates
- * with App Bridge session tokens instead. Shopify should therefore never send a
+ * This app has no OAuth flow — Shopify's managed install grants the scopes in
+ * shopify.app.toml without an authorization code, and the embedded admin
+ * authenticates with App Bridge session tokens and token exchange instead. Shopify should therefore never send a
  * merchant here.
  *
  * It exists because "should never" is not "cannot", and a declared redirect URL

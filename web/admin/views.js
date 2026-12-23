@@ -113,9 +113,10 @@ function homePage() {
     '</section>' +
 
     '<section>' +
-    '<h2>One thing to do by hand</h2>' +
-    '<p class="hint">Neither can be done from here — both live in the theme, which this app has no ' +
-    'permission to edit.</p>' +
+    '<h2>App embed</h2>' +
+    '<p class="hint">Read from your published theme\'s settings. This app can read your theme but ' +
+    'never edits it, so switching the embed on is done in the theme editor.</p>' +
+    '<div id="embedStatus"><p class="hint">Checking your live theme\u2026</p></div>' +
     '<ol style="margin:0;padding-left:20px">' +
     '<li style="margin-bottom:8px">Turn on the <strong>Pocketfront PWA</strong> app embed in ' +
     '<span id="themeEditorLink">Theme editor &rsaquo; App embeds</span>. Nothing else has any effect until that is on.</li>' +
@@ -152,8 +153,12 @@ function configurationPage() {
     '<div>' +
 
     '<section>' +
-    '<h2>Home screen</h2>' +
-    '<p class="hint">What the app is called once it is installed.</p>' +
+    '<div class="between">' +
+    '<div><h2 style="margin:0">Home screen</h2>' +
+    '<p class="hint">What the app is called once it is installed.</p></div>' +
+    '<button type="button" class="secondary small" id="useStoreDetails">Use store details</button>' +
+    '</div>' +
+    '<p class="hint" id="storeDetailsNote" style="margin:0 0 12px"></p>' +
     '<div class="grid">' +
     field('name', 'App name', counted('name', 45, 'Your store'),
       'Shown in the install dialog and the app window title.') +
@@ -533,9 +538,15 @@ function settingsPage() {
 
     '<section>' +
     '<h2>Shortcuts</h2>' +
-    '<p class="hint">Up to four. Long-press the icon on Android, right-click it on desktop.</p>' +
+    '<p class="hint">Up to four. Long-press the icon on Android, right-click it on desktop. Pick a ' +
+    'product or collection from your store and its link is kept up to date if the handle changes; ' +
+    'one that is deleted or unpublished is dropped on the next save.</p>' +
     '<div id="shortcuts"></div>' +
-    '<button type="button" class="secondary small" id="addShortcut">Add shortcut</button>' +
+    '<div class="row">' +
+    '<button type="button" class="secondary small" id="pickCollection">Add a collection</button>' +
+    '<button type="button" class="secondary small" id="pickProduct">Add a product</button>' +
+    '<button type="button" class="secondary small" id="addShortcut">Add a custom link</button>' +
+    '</div>' +
     '</section>' +
 
     '<section>' +
@@ -855,8 +866,12 @@ function html(shop, apiKey, planHandle) {
   // Both are absolute URLs to admin.shopify.com and the storefront, built here
   // because the client script has neither the shop nor the handle — it only
   // ever learns the shop from a signed token, and that arrives later.
+  //
+  // activateAppId opens the theme editor with this app's embed already
+  // switched on, so the merchant only has to press Save.
   const themeEditorLink = storeHandle
-    ? 'https://admin.shopify.com/store/' + escapeHtml(storeHandle) + '/themes/current/editor?context=apps'
+    ? 'https://admin.shopify.com/store/' + escapeHtml(storeHandle) + '/themes/current/editor?context=apps' +
+      (apiKey ? '&amp;activateAppId=' + escapeHtml(apiKey) + '/pwa' : '')
     : '';
   const previewLink = shop ? 'https://' + escapeHtml(shop) + '/?pwa-preview=1' : '';
 

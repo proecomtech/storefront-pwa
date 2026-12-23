@@ -634,8 +634,10 @@
         <code>/</code> and <code>/api/*</code> are the embedded admin, authorised
         per request by an App Bridge session token.</p>
 
-      <p>The app requests <strong>no Admin API scopes</strong> and stores no access
-        token, so there is no OAuth token database to provision or back up.</p>
+      <p>The app requests two read-only scopes (<code>read_products</code>,
+        <code>read_themes</code>) and stores no access token — tokens come from token
+        exchange per request and live in memory — so there is no OAuth token database
+        to provision or back up.</p>
 
       <h3>What works once it is deployed</h3>
 
