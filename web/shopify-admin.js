@@ -313,10 +313,14 @@ async function themeFileText(body) {
  * the theme's own settings (read_themes) rather than guessed from storefront
  * HTML — a cached or password-protected storefront cannot mislead it.
  *
- * `blockMatch` is a substring of the embed's block type, normally
- * "/blocks/pwa/<extension uid>".
+ * Block types in settings_data.json look like
+ * "shopify://apps/<app>/blocks/<block handle>/<id>". The trailing id is
+ * Shopify's, and is not reliably the `uid` in the extension's toml, so the
+ * embed is found by its block handle. When `preferId` is given and some block
+ * carries it, only those blocks count — that keeps another app's block that
+ * happens to share the handle out of the answer.
  */
-async function appEmbedStatus(shop, sessionToken, blockMatch) {
+async function appEmbedStatus(shop, sessionToken, blockHandle, preferId) {
   const data = await graphql(shop, sessionToken, LIVE_THEME_QUERY, {});
   const theme = data.themes && data.themes.nodes && data.themes.nodes[0];
   if (!theme) return { theme: null, found: false, enabled: false };
@@ -335,13 +339,18 @@ async function appEmbedStatus(shop, sessionToken, blockMatch) {
   if (typeof current === 'string') current = (json.presets || {})[current];
   const blocks = (current && current.blocks) || {};
 
-  for (const block of Object.values(blocks)) {
-    if (block && typeof block.type === 'string' && block.type.includes(blockMatch)) {
-      result.found = true;
-      result.enabled = block.disabled !== true;
-      if (result.enabled) break;
-    }
+  const marker = '/blocks/' + blockHandle + '/';
+  let candidates = Object.values(blocks).filter((block) =>
+    block && typeof block.type === 'string' &&
+    block.type.startsWith('shopify://apps/') && block.type.includes(marker));
+
+  if (preferId) {
+    const exact = candidates.filter((block) => block.type.endsWith('/' + preferId));
+    if (exact.length) candidates = exact;
   }
+
+  result.found = candidates.length > 0;
+  result.enabled = candidates.some((block) => block.disabled !== true);
   return result;
 }
 

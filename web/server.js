@@ -46,13 +46,14 @@ const DEFAULT_PROXY_BASE = '/apps/pwa';
 const APP_VERSION = require('../package.json').version;
 
 /**
- * What identifies this app's embed in a theme's settings_data.json: block types
- * there look like "shopify://apps/<app>/blocks/pwa/<extension uid>". The uid is
- * read from the extension's own toml so there is no second copy to drift; if
- * the extension folder is not deployed alongside the server, PWA_EMBED_UID or
- * the bare block handle is used instead.
+ * How this app's embed is recognised in a theme's settings_data.json, where
+ * block types look like "shopify://apps/<app>/blocks/pwa/<id>". The block
+ * handle is the Liquid file's name (blocks/pwa.liquid) and is what decides the
+ * match. The extension uid is only a tie-breaker, because the id Shopify
+ * writes into the theme is not guaranteed to be the toml's uid.
  */
-const EMBED_BLOCK_MATCH = (function () {
+const EMBED_BLOCK_HANDLE = 'pwa';
+const EMBED_UID = (function () {
   let uid = String(process.env.PWA_EMBED_UID || '').trim();
   if (!uid) {
     try {
@@ -64,7 +65,7 @@ const EMBED_BLOCK_MATCH = (function () {
       uid = '';
     }
   }
-  return '/blocks/pwa/' + uid;
+  return uid;
 })();
 
 const app = express();
@@ -720,7 +721,7 @@ app.post('/api/links/resolve', auth.requireSession, async (req, res) => {
  */
 async function embedStatus(shop, sessionToken) {
   try {
-    return await shopifyAdmin.appEmbedStatus(shop, sessionToken, EMBED_BLOCK_MATCH);
+    return await shopifyAdmin.appEmbedStatus(shop, sessionToken, EMBED_BLOCK_HANDLE, EMBED_UID);
   } catch (err) {
     return { error: err.message };
   }

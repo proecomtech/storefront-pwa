@@ -542,14 +542,60 @@ function script() {
     return div;
   }
 
+  /*
+   * Shopify's own answer to "is the embed on", from App Bridge.
+   *
+   * shopify.app.extensions() reports the activation of every block this app
+   * ships on the published theme, by block handle (the Liquid file's name), so
+   * it does not depend on how the theme's settings file spells the block.
+   * Resolves to null where App Bridge cannot answer, and the caller then keeps
+   * the server's reading of the theme instead.
+   */
+  var EMBED_HANDLE = 'pwa';
+
+  function appBridgeEmbed() {
+    if (!window.shopify || !window.shopify.app || typeof window.shopify.app.extensions !== 'function') {
+      return Promise.resolve(null);
+    }
+    return window.shopify.app.extensions().then(function (extensions) {
+      var found = false;
+      var enabled = false;
+      (extensions || []).forEach(function (ext) {
+        if (!ext || ext.type !== 'theme_app_extension') return;
+        (ext.activations || []).forEach(function (block) {
+          if (!block || block.handle !== EMBED_HANDLE) return;
+          found = true;
+          if (block.status === 'active') enabled = true;
+        });
+      });
+      return { found: found, enabled: enabled };
+    }).catch(function () { return null; });
+  }
+
+  /*
+   * Merge the two readings. The server knows the theme's name and reads the
+   * theme through the Admin API; App Bridge is the authority on whether the
+   * block is active. Where App Bridge answers, its answer wins.
+   */
+  function embedStatus() {
+    var fromServer = api('/api/theme-embed').catch(function (err) { return { error: err.message }; });
+    return Promise.all([fromServer, appBridgeEmbed()]).then(function (results) {
+      var s = results[0] || {};
+      var bridge = results[1];
+      if (!bridge) return s;
+      return {
+        theme: s.theme || { name: 'your published theme' },
+        found: bridge.found || Boolean(s.found),
+        enabled: bridge.enabled
+      };
+    });
+  }
+
   function loadEmbed() {
     var box = el('embedStatus');
-    return api('/api/theme-embed').then(function (s) {
+    return embedStatus().then(function (s) {
       clear(box);
       box.appendChild(embedBox(s));
-    }).catch(function (err) {
-      clear(box);
-      box.appendChild(embedBox({ error: err.message }));
     });
   }
 
@@ -1636,7 +1682,13 @@ function script() {
     button.disabled = true;
     el('setupWhen').textContent = 'Checking your storefront\\u2026';
 
-    return api('/api/setup').then(renderSetup).catch(function (err) {
+    // The wizard shows the same merged embed status as Home, so the two pages
+    // cannot disagree about the same theme.
+    return Promise.all([api('/api/setup'), embedStatus()]).then(function (results) {
+      var data = results[0];
+      data.themeEmbed = results[1];
+      renderSetup(data);
+    }).catch(function (err) {
       el('setupWhen').textContent = '';
       banner('bad', 'Could not run the checks', [err.message]);
     }).then(function () {
