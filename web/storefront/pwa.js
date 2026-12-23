@@ -52,6 +52,24 @@
     }
   })();
 
+  /*
+   * The theme editor. Shopify sets Shopify.designMode on the preview it renders
+   * there, and the merchant is the only person looking at it.
+   *
+   * It behaves like a preview — the card shows at once, so the embed can be
+   * seen working where it is switched on — and on top of that registers no
+   * service worker, because a worker installed into the editor's preview frame
+   * would cache an editor session as if it were the storefront. Nothing is
+   * counted either: a merchant designing their theme is not a customer.
+   */
+  var DESIGN_MODE = (function () {
+    try {
+      return Boolean(window.Shopify && window.Shopify.designMode);
+    } catch (e) {
+      return false;
+    }
+  })();
+
   /* ---------------------------------------------------------------- helpers */
 
   function store(key, value) {
@@ -127,7 +145,7 @@
     // PREVIEW is here rather than at each call site so that every event type —
     // shown, clicked, dismissed, installed, launched — is covered by one line.
     // A merchant checking their own card must not move their own analytics.
-    if (!CFG.eventUrl || isAutomated() || PREVIEW) return;
+    if (!CFG.eventUrl || isAutomated() || PREVIEW || DESIGN_MODE) return;
     try {
       var url = CFG.eventUrl + (CFG.eventUrl.indexOf('?') === -1 ? '?' : '&') +
                 'type=' + encodeURIComponent(type) +
@@ -406,7 +424,7 @@
   }
 
   function registerServiceWorker() {
-    if (!CFG.sw.enabled) return;
+    if (!CFG.sw.enabled || DESIGN_MODE) return;
     if (!('serviceWorker' in navigator)) return;
 
     function record(state) {
@@ -827,7 +845,7 @@
 
     // The rest are per-visitor history, which is exactly what a preview is for
     // getting past.
-    if (PREVIEW) return true;
+    if (PREVIEW || DESIGN_MODE) return true;
 
     if (isAutomated()) return false;
     if (stored(INSTALLED_KEY) === '1') return false;
@@ -840,7 +858,7 @@
 
     // A preview waits for nothing. The delay is the single most common reason a
     // merchant concludes the card is broken.
-    var delay = PREVIEW ? 0 : Math.max(0, CFG.install.delaySeconds) * 1000;
+    var delay = PREVIEW || DESIGN_MODE ? 0 : Math.max(0, CFG.install.delaySeconds) * 1000;
 
     window.setTimeout(function () {
       // Conditions are re-checked on fire: the visitor may have installed from
@@ -860,7 +878,7 @@
       // PREVIEW overrides the capability guard too: a merchant on desktop
       // Firefox still needs to see what their customers will get, and the card
       // says so itself once it is open.
-      if (PREVIEW || deferredPrompt || instructionsFor(platform()).length) {
+      if (PREVIEW || DESIGN_MODE || deferredPrompt || instructionsFor(platform()).length) {
         showPrompt();
         if (markSession(SEEN_KEY)) send('shown');
       }

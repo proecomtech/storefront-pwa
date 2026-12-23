@@ -218,11 +218,17 @@ async function run() {
   // gates a preview has to clear all consult PREVIEW, since a preview that
   // silently obeys the delay is the exact failure it exists to rule out.
   ok('pwa.js reads the preview flag from the URL', pwa.includes('pwa-preview=1'));
-  ok('a preview skips the delay', pwa.includes('var delay = PREVIEW ? 0 :'));
-  ok('a preview ignores dismissal and install history', pwa.includes('if (PREVIEW) return true;'));
+  ok('a preview skips the delay', pwa.includes('var delay = PREVIEW || DESIGN_MODE ? 0 :'));
+  ok('a preview ignores dismissal and install history', pwa.includes('if (PREVIEW || DESIGN_MODE) return true;'));
   ok('a preview shows the card even where nothing can install',
-    pwa.includes('if (PREVIEW || deferredPrompt || instructionsFor(platform()).length)'));
-  ok('a preview writes no analytics', pwa.includes('|| PREVIEW) return;'));
+    pwa.includes('if (PREVIEW || DESIGN_MODE || deferredPrompt || instructionsFor(platform()).length)'));
+  ok('a preview writes no analytics', pwa.includes('|| PREVIEW || DESIGN_MODE) return;'));
+
+  // The theme editor is the merchant looking at their own theme: it previews
+  // the card, but must neither count as a visitor nor install a service worker
+  // into the editor's preview frame.
+  ok('pwa.js detects the theme editor', pwa.includes('window.Shopify.designMode'));
+  ok('the theme editor registers no service worker', pwa.includes('if (!CFG.sw.enabled || DESIGN_MODE) return;'));
   ok('closing a preview does not suppress the real card',
     pwa.includes('if (PREVIEW) return hideCard();'));
 
@@ -1004,7 +1010,12 @@ async function run() {
 
   console.log('\n== the admin screen ==');
 
-  res = await fetch(BASE + '/?shop=' + SHOP);
+  res = await fetch(BASE + '/?shop=' + SHOP, { redirect: 'manual' });
+  ok('opened outside the Shopify admin, it redirects into it',
+    res.status === 302 && String(res.headers.get('location') || '').startsWith('https://admin.shopify.com/store/'),
+    'got ' + res.status + ' ' + res.headers.get('location'));
+
+  res = await fetch(BASE + '/?shop=' + SHOP + '&embedded=1&host=YWRtaW4uc2hvcGlmeS5jb20');
   const adminHtml = await res.text();
   ok('the admin renders', res.status === 200, 'got ' + res.status);
   ok('it is framed only by this shop and the Shopify admin',

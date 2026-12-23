@@ -1212,6 +1212,22 @@ app.get('/', (req, res) => {
   const rawShop = String(req.query.shop || '').toLowerCase();
   const shop = settingsStore.isValidShop(rawShop) ? rawShop : null;
 
+  /*
+   * Opened at the top level rather than inside the Shopify admin — a bookmark,
+   * the app URL pasted into a tab, a link from an email. App Bridge cannot mint
+   * a session token outside the admin, so the shell would load and then fail on
+   * its first request. Send the merchant to the app inside the admin instead,
+   * which is what Shopify's own libraries do. The admin always loads this page
+   * with embedded=1 and a host, so it never takes this branch.
+   */
+  if (shop && req.query.embedded !== '1' && !req.query.host && billing.APP_HANDLE) {
+    const rawHandle = String(req.query.plan_handle || '');
+    const keep = /^[a-z0-9][a-z0-9_-]{0,79}$/i.test(rawHandle) ? '?plan_handle=' + encodeURIComponent(rawHandle) : '';
+    res.set('Cache-Control', 'no-store');
+    return res.redirect(302, 'https://admin.shopify.com/store/' + shop.replace(/\.myshopify\.com$/, '') +
+      '/apps/' + billing.APP_HANDLE + keep);
+  }
+
   res.set({
     'Content-Type': 'text/html; charset=utf-8',
     // Without a frame-ancestors naming the requesting shop, the browser refuses
